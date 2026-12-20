@@ -1,0 +1,14 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lib:
+    uses: lukegalea/ci-kit/.github/workflows/elixir-lib.yml@v1
