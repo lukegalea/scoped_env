@@ -11,4 +11,10 @@ permissions:
 
 jobs:
   lib:
+    # elixir-lib reports a red main or tag through main-red-issue, which needs
+    # issues: write (and actions: read to name the failed jobs).
+    permissions:
+      contents: read
+      actions: read
+      issues: write
     uses: lukegalea/ci-kit/.github/workflows/elixir-lib.yml@v1
