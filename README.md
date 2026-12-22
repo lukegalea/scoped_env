@@ -75,24 +75,32 @@ Overrides are removed when the test exits. Call the setters from `setup` or the 
 | `ScopedEnv.Telemetry.attach_owned/2` | a telemetry handler that forwards only this test's events (needs `:telemetry`) |
 | `ScopedEnv.MixShell` | a Mix shell chosen per test: `install!/0` once, `capture/0` per test |
 | `ScopedEnv.Guard` | static checks for a guard test: no global writes in async files, a reason on every `async: false` |
+| `ScopedEnv.Guard.Case` | the whole guard as one test module, with a seed list of serial files and allow lists that only shrink |
 
 ## A guard test
 
 ```elixir
-defmodule MyApp.TestIsolationGuardTest do
-  use ExUnit.Case, async: true
-
-  @files Path.wildcard("test/**/*_test.exs")
-
-  test "an async file writes no node-global state" do
-    assert ScopedEnv.Guard.global_writes(@files) == []
-  end
-
-  test "a serial file says why" do
-    assert ScopedEnv.Guard.undocumented_serial(@files) == []
-  end
+defmodule MyApp.SerialFilesGuardTest do
+  use ScopedEnv.Guard.Case, serial_seed: "test/serial_files.txt"
 end
 ```
+
+It reads `test/**/*_test.exs` and the helpers in `test/support/**/*.ex`, with no compilation and
+no database, and fails when:
+
+- a serial test file is neither on the seed list nor commented, within 4 lines above its
+  `async: false`, with the global resource that forces it;
+- an async file writes node-global state (`Application.put_env`, `System.put_env`,
+  `Logger.configure`, `:telemetry.attach` and the rest of `ScopedEnv.Guard.needles/0`), itself or
+  through a helper it calls, imports, `use`s or names in `setup`;
+- an entry on the seed list or an allow list is gone or no longer needed, so the lists only
+  shrink.
+
+`:serial_seed` is a list of paths or the path of a file with one per line. `:global_write_allow`
+lists async files that still write, and `:helper_write_allow` maps `{module, fun}` to why an async
+file may call that writing helper (a memoised `:persistent_term` cache, say). Say why next to each
+list. The primitives (`ScopedEnv.Guard.global_writes/2`, `undocumented_serial/2`) are public for
+checks of your own.
 
 ## What stays serial
 

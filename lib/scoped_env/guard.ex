@@ -1,6 +1,7 @@
 defmodule ScopedEnv.Guard do
   @moduledoc """
-  Static checks that keep an async suite async, for a guard test in the host:
+  Static checks that keep an async suite async. `ScopedEnv.Guard.Case` puts them together as one
+  test module; use these directly for a check of your own:
 
       defmodule MyApp.TestIsolationGuardTest do
         use ExUnit.Case, async: true
