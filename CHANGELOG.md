@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.3.0
+
+- `:helper_write_allow` entries are taken out before a write spreads to callers, and may name a
+  private function. Allow the one function that makes the write, and every helper that reaches it
+  only through that function is clear. An entry that writes only through another entry is stale,
+  as is one that no longer writes, so the list only shrinks. (Before, allowing a function did not
+  clear its callers, so one cache needed an entry per public caller.)
+- `:global_writers` names a host's own functions that write node-global state (a fault switch over
+  the application environment, say), and `:global_writer_paths` the library files whose functions
+  reach them, in the same file or another.
+- Test files are read for their syntax, as helpers are: a needle or a writer is seen through
+  `alias X`, `alias X, as: Y`, `alias X.{A, B}` and `import`. A needle's text inside a string no
+  longer counts, so a `:global_write_allow` entry held only by fixture text goes stale. One message
+  per call instead of one per line.
+- `ScopedEnv.Guard.Helpers.scan/2` takes `:allow`, `:global_writers` and `:global_writer_paths`;
+  `stale_allow/1` and `needle/1` are new; `called/2` also returns the needles a file calls.
+
 ## v0.2.0
 
 - `ScopedEnv.Guard.Case`: `use ScopedEnv.Guard.Case, serial_seed: ...` is a whole serial-files

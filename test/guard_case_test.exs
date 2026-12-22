@@ -259,7 +259,7 @@ defmodule ScopedEnv.Guard.CaseTest do
       assert message =~ "#{calls}: calls H.other, which writes"
 
       assert Case.stale_helper_write_allow(opts) == [
-               "H.clean: no longer writes node-global state; delete {H, :clean} from :helper_write_allow"
+               "H.clean: no longer writes node-global state except through another allowed entry; delete {H, :clean} from :helper_write_allow"
              ]
     end
 
@@ -279,6 +279,175 @@ defmodule ScopedEnv.Guard.CaseTest do
                  global_write_allow: [calls],
                  helper_write_allow: %{{H, :cached} => "a memoised cache"}
                )
+    end
+
+    test "an allowed private writer stops the write reaching its callers", %{tmp_dir: dir} do
+      helper =
+        write!(dir, "support/schema.ex", """
+        defmodule MyApp.Schema do
+          def assert_valid(x), do: validate(x)
+          def validate(x), do: {cached(), x}
+          def spec, do: cached()
+          def other, do: Process.register(self(), :x)
+          defp cached, do: :persistent_term.put(:schema, 1)
+        end
+        """)
+
+      calls =
+        async_test!(dir, "calls_test.exs", """
+          alias MyApp.Schema
+          test "x", do: {Schema.assert_valid(1), Schema.validate(1), Schema.spec(), Schema.other()}
+        """)
+
+      allow = %{{MyApp.Schema, :cached} => "memoises one value for every test"}
+      opts = [tests: [calls], helpers: [helper], helper_write_allow: allow]
+
+      assert [message] = Case.async_writes(opts)
+      assert message =~ "#{calls}: calls MyApp.Schema.other, which writes"
+      assert Case.stale_helper_write_allow(opts) == []
+    end
+
+    test "a private entry that no longer writes, or writes only through another entry, must go",
+         %{tmp_dir: dir} do
+      helper =
+        write!(dir, "support/schema.ex", """
+        defmodule MyApp.Schema do
+          def spec, do: cached()
+          def validate(x), do: {spec(), x}
+          defp cached, do: :persistent_term.put(:schema, 1)
+          defp was_cached, do: :ok
+        end
+        """)
+
+      allow = %{
+        {MyApp.Schema, :cached} => "memoises one value",
+        {MyApp.Schema, :was_cached} => "used to memoise",
+        {MyApp.Schema, :validate} => "reaches the cache only through cached/0"
+      }
+
+      assert Case.stale_helper_write_allow(helpers: [helper], helper_write_allow: allow) == [
+               "MyApp.Schema.validate: no longer writes node-global state except through another allowed entry; delete {MyApp.Schema, :validate} from :helper_write_allow",
+               "MyApp.Schema.was_cached: no longer writes node-global state except through another allowed entry; delete {MyApp.Schema, :was_cached} from :helper_write_allow"
+             ]
+    end
+  end
+
+  describe "aliases" do
+    test "a needle or a declared writer is seen through alias, alias as and alias braces", %{
+      tmp_dir: dir
+    } do
+      direct =
+        async_test!(dir, "direct_test.exs", """
+          alias Ecto.Adapters.SQL.Sandbox, as: DB
+          setup do: DB.mode(MyApp.Repo, :manual)
+        """)
+
+      braces =
+        async_test!(dir, "braces_test.exs", """
+          alias MyApp.{Faults, Other}
+          test "x", do: {Faults.arm(:point, :raise), Other.ok()}
+        """)
+
+      renamed =
+        async_test!(dir, "renamed_test.exs", """
+          alias MyApp.Faults, as: F
+          test "x", do: F.disarm_all()
+        """)
+
+      plain =
+        async_test!(dir, "plain_test.exs", """
+          alias MyApp.Faults
+          test "x", do: Faults.arm(:point, :raise)
+        """)
+
+      imported =
+        async_test!(dir, "imported_test.exs", """
+          import MyApp.Faults
+          test "x", do: arm(:point, :raise)
+        """)
+
+      unrelated =
+        async_test!(dir, "unrelated_test.exs", """
+          alias Other.Faults
+          test "x", do: Faults.arm(:point, :raise)
+        """)
+
+      helper =
+        write!(dir, "support/fault_helpers.ex", """
+        defmodule MyApp.FaultHelpers do
+          alias MyApp.Faults, as: F
+          def kill_next!, do: F.arm(:point, :kill)
+        end
+        """)
+
+      via_helper =
+        async_test!(
+          dir,
+          "via_helper_test.exs",
+          ~s|  test "x", do: MyApp.FaultHelpers.kill_next!()|
+        )
+
+      messages =
+        Case.async_writes(
+          tests: [direct, braces, renamed, plain, imported, unrelated, via_helper],
+          helpers: [helper],
+          global_writers: [{MyApp.Faults, :arm}, {MyApp.Faults, :disarm_all}]
+        )
+
+      assert Enum.sort(messages) ==
+               Enum.sort([
+                 "#{direct}: `Sandbox.mode` in an async file; use nothing: async tests already run in manual mode",
+                 "#{braces}: calls MyApp.Faults.arm, which writes node-global state; scope it with ScopedEnv.Test, or keep the file serial",
+                 "#{renamed}: calls MyApp.Faults.disarm_all, which writes node-global state; scope it with ScopedEnv.Test, or keep the file serial",
+                 "#{plain}: calls MyApp.Faults.arm, which writes node-global state; scope it with ScopedEnv.Test, or keep the file serial",
+                 "#{imported}: calls MyApp.Faults.arm, which writes node-global state; scope it with ScopedEnv.Test, or keep the file serial",
+                 "#{via_helper}: calls MyApp.FaultHelpers.kill_next!, which writes node-global state; scope it with ScopedEnv.Test, or keep the file serial"
+               ])
+    end
+  end
+
+  describe "global_writer_paths" do
+    test "a library function that reaches a declared writer, in its file or another, is a writer",
+         %{tmp_dir: dir} do
+      write!(dir, "lib/my_app/showcase.ex", """
+      defmodule MyApp.Showcase do
+        alias MyApp.Faults
+
+        @doc "Mentions Faults.arm without calling it."
+        def target, do: :point
+        def arm_timeout, do: Faults.arm(:timeout, :raise, skip: 1)
+        def time_out_after_lookups, do: arm_timeout()
+        def cache!, do: :persistent_term.put(:showcase, 1)
+      end
+      """)
+
+      write!(dir, "lib/my_app/demo.ex", """
+      defmodule MyApp.Demo do
+        alias MyApp.Showcase, as: S
+        def break_everything, do: S.time_out_after_lookups()
+      end
+      """)
+
+      wrapper =
+        async_test!(dir, "wrapper_test.exs", ~s|  test "x", do: MyApp.Demo.break_everything()|)
+
+      clean =
+        async_test!(dir, "clean_test.exs", """
+          alias MyApp.Showcase
+          test "x", do: {Showcase.target(), Showcase.cache!()}
+        """)
+
+      opts =
+        Case.config(
+          tests: [wrapper, clean],
+          helpers: [],
+          global_writers: [{MyApp.Faults, :arm}],
+          global_writer_paths: [Path.join(dir, "lib/**/*.ex")]
+        )
+
+      assert Case.async_writes(opts) == [
+               "#{wrapper}: calls MyApp.Demo.break_everything, which writes node-global state; scope it with ScopedEnv.Test, or keep the file serial"
+             ]
     end
   end
 end
