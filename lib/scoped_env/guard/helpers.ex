@@ -23,35 +23,84 @@ defmodule ScopedEnv.Guard.Helpers do
 
   @def_kinds [:def, :defp, :defmacro, :defmacrop]
 
-  defstruct writers: MapSet.new(), imports: %{}
+  defstruct writers: MapSet.new(), imports: %{}, defs: [], direct: MapSet.new(), allow: []
 
-  @typedoc "The helpers that write, and the modules each helper module imports."
+  @typedoc """
+  The helpers that write, and the modules each helper module imports. The other fields are what
+  `stale_allow/1` needs.
+  """
   @type t :: %__MODULE__{
           writers: MapSet.t({module(), atom()}),
-          imports: %{module() => [module()]}
+          imports: %{module() => [module()]},
+          defs: [tuple()],
+          direct: MapSet.t({module(), atom()}),
+          allow: [{module(), atom()}]
         }
 
-  @doc "Reads the helper files among `paths`."
-  @spec scan([Path.t()]) :: t()
-  def scan(paths) do
+  @doc """
+  Reads the helper files among `paths`. Options:
+
+    * `:allow` - `{module, fun}` entries that do not count as writing. They are taken out before a
+      write spreads to callers, so allowing the one function that writes (public or private)
+      clears every function that reaches the write only through it.
+    * `:global_writers` - `{module, fun}` entries that write node-global state the needles do not
+      name, such as a host's own `Faults.arm/3`. A call to one counts as a write, as a needle does.
+    * `:global_writer_paths` - more files (a host's `lib/`) whose functions count as writers when
+      they reach a `:global_writers` entry, across files. Only those entries count there, not the
+      needles: library code writes node-global state for its own reasons (a boot-time cache), and
+      a static read cannot tell that write from one a test makes.
+  """
+  @spec scan([Path.t()], keyword()) :: t()
+  def scan(paths, opts \\ []) do
+    allow = Keyword.get(opts, :allow, [])
+    declared = Keyword.get(opts, :global_writers, [])
     modules = Enum.flat_map(paths, &modules/1)
-    defs = Enum.flat_map(modules, & &1.defs)
+    helper_defs = Enum.flat_map(modules, & &1.defs)
+
+    lib_defs =
+      for path <- Keyword.get(opts, :global_writer_paths, []),
+          module <- modules(path),
+          def <- module.defs,
+          do: def
+
+    defs = helper_defs ++ lib_defs
 
     direct =
-      for {mod, fun, _public?, calls} <- defs, Enum.any?(calls, &needle?/1), into: MapSet.new() do
-        {mod, fun}
-      end
+      MapSet.new(
+        declared ++
+          writes_directly(helper_defs, &(&1 in declared or needle(&1) != nil)) ++
+          writes_directly(lib_defs, &(&1 in declared))
+      )
 
-    writing = spread(defs, direct)
-    public = for {mod, fun, true, _calls} <- defs, into: MapSet.new(), do: {mod, fun}
+    writing = spread(defs, MapSet.difference(direct, MapSet.new(allow)), allow)
+    callable = MapSet.new(declared ++ for({mod, fun, true, _calls} <- defs, do: {mod, fun}))
 
     %__MODULE__{
-      writers: MapSet.intersection(writing, public),
-      imports: Map.new(modules, &{&1.module, &1.imports})
+      writers: MapSet.intersection(writing, callable),
+      imports: Map.new(modules, &{&1.module, &1.imports}),
+      defs: defs,
+      direct: direct,
+      allow: allow
     }
   end
 
-  @doc "The writing helpers the test file at `path` calls, by name, through an `import` or a `use`."
+  @doc """
+  The `:allow` entries a scan does not need: an entry that writes nothing once the other entries
+  are taken out, either because it no longer writes or because it writes only through another
+  allowed entry. Private functions count, so an entry naming one goes stale too.
+  """
+  @spec stale_allow(t()) :: [{module(), atom()}]
+  def stale_allow(%__MODULE__{defs: defs, direct: direct, allow: allow}) do
+    for entry <- allow,
+        others = List.delete(allow, entry),
+        entry not in spread(defs, MapSet.difference(direct, MapSet.new(others)), others),
+        do: entry
+  end
+
+  @doc """
+  The writes the test file at `path` makes: the needles and the writing helpers it calls, by name,
+  through an alias, an `import` or a `use`.
+  """
   @spec called(Path.t(), t()) :: [{module(), atom()}]
   def called(path, %__MODULE__{} = scan) do
     ast = path |> File.read!() |> Code.string_to_quoted!()
@@ -60,7 +109,26 @@ defmodule ScopedEnv.Guard.Helpers do
     used = for {mod, :__using__} <- calls(ast, [], aliases, nil), do: mod
     locals = Enum.uniq(own ++ Enum.flat_map(used, &Map.get(scan.imports, &1, [])))
 
-    for hit <- calls(ast, locals, aliases, nil), hit in scan.writers, uniq: true, do: hit
+    for hit <- calls(ast, locals, aliases, nil),
+        hit in scan.writers or needle(hit) != nil,
+        uniq: true,
+        do: hit
+  end
+
+  @doc """
+  The needle a call is, as `{needle, what to use instead}` from `ScopedEnv.Guard.needles/0`, or
+  `nil`. A module matches by its last segment, so `alias Ecto.Adapters.SQL.Sandbox, as: DB` then
+  `DB.mode(...)` is `Sandbox.mode(`. `Mix.shell/0` is a read and never reaches here.
+  """
+  @spec needle({module(), atom()}) :: {String.t(), String.t()} | nil
+  def needle({mod, fun}) do
+    name = Atom.to_string(fun)
+    short = short_name(mod)
+
+    Enum.find(ScopedEnv.Guard.needles(), fn {needle, _instead} ->
+      [needle_mod, needle_fun] = needle |> String.trim_trailing("(") |> String.split(".")
+      needle_mod == short and needle_fun == name
+    end)
   end
 
   @doc "How a writer reads in a message: `Mod.fun`, or `use Mod` for a case template's setup."
@@ -68,27 +136,20 @@ defmodule ScopedEnv.Guard.Helpers do
   def describe({mod, :__using__}), do: "use #{inspect(mod)}"
   def describe({mod, fun}), do: "#{inspect(mod)}.#{fun}"
 
-  # A function that calls a writing one writes too.
-  defp spread(defs, writing) do
+  defp writes_directly(defs, write?) do
+    for {mod, fun, _public?, calls} <- defs, Enum.any?(calls, write?), do: {mod, fun}
+  end
+
+  # A function that calls a writing one writes too, unless it is allowed.
+  defp spread(defs, writing, allow) do
     grown =
       for {mod, fun, _public?, calls} <- defs,
+          {mod, fun} not in allow,
           Enum.any?(calls, &(&1 in writing)),
           into: writing,
           do: {mod, fun}
 
-    if grown == writing, do: writing, else: spread(defs, grown)
-  end
-
-  @needles for {needle, _instead} <- ScopedEnv.Guard.needles(),
-               do: needle |> String.trim_trailing("(") |> String.split(".") |> List.to_tuple()
-
-  defp needle?({mod, fun}) do
-    name = Atom.to_string(fun)
-    short = short_name(mod)
-
-    Enum.any?(@needles, fn {needle_mod, needle_fun} ->
-      needle_fun == name and needle_mod == short
-    end)
+    if grown == writing, do: writing, else: spread(defs, grown, allow)
   end
 
   defp short_name(mod) when is_atom(mod), do: mod |> inspect() |> String.split(".") |> List.last()

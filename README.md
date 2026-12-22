@@ -98,8 +98,10 @@ no database, and fails when:
 
 `:serial_seed` is a list of paths or the path of a file with one per line. `:global_write_allow`
 lists async files that still write, and `:helper_write_allow` maps `{module, fun}` to why an async
-file may call that writing helper (a memoised `:persistent_term` cache, say). Say why next to each
-list. The primitives (`ScopedEnv.Guard.global_writes/2`, `undocumented_serial/2`) are public for
+file may call that writing helper (a memoised `:persistent_term` cache, say). Name the function
+that makes the write, even a private one: its callers are clear too. `:global_writers` names your
+own functions that write node-global state, and `:global_writer_paths` the `lib/` files whose
+functions reach them. Calls resolve through `alias` and `import`. Say why next to each list. The primitives (`ScopedEnv.Guard.global_writes/2`, `undocumented_serial/2`) are public for
 checks of your own.
 
 ## What stays serial

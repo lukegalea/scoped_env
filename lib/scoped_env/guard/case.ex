@@ -12,10 +12,13 @@ defmodule ScopedEnv.Guard.Case do
     * a test file that is not `async: true` is not on the seed list and has no comment within 4
       lines above its `async: false` naming the global resource that forces it;
     * a seed entry is gone or now async (the list only shrinks);
-    * an async file writes node-global state (`ScopedEnv.Guard.needles/0`), itself or through a
-      helper it calls, imports, `use`s or names in `setup`, unless it is on `:global_write_allow`;
+    * an async file writes node-global state (`ScopedEnv.Guard.needles/0`, or a
+      `:global_writers` entry), itself or through a helper it calls, imports, `use`s or names in
+      `setup`, unless it is on `:global_write_allow`. Calls resolve through `alias` (`alias X`,
+      `alias X, as: Y`, `alias X.{A, B}`) and `import`, in test files, helpers and
+      `:global_writer_paths` alike;
     * an allowed file is gone, or no longer writes (the list only shrinks);
-    * a `:helper_write_allow` entry no longer writes.
+    * a `:helper_write_allow` entry writes nothing once the other entries are taken out.
 
   Options:
 
@@ -23,10 +26,27 @@ defmodule ScopedEnv.Guard.Case do
       file listing one per line (`#` starts a comment line).
     * `:global_write_allow` - async test files that still write node-global state. Say why next to
       the list.
-    * `:helper_write_allow` - `%{{module, fun} => why an async file may call it}`: helpers whose
-      write is safe under concurrency, such as a memoised `:persistent_term` cache or a telemetry
-      handler with a unique id that forwards only to its caller. A case template whose setup
-      writes is `{Mod, :__using__}`.
+    * `:helper_write_allow` - `%{{module, fun} => why an async file may call it}`: helper functions
+      whose write is safe under concurrency, such as a memoised `:persistent_term` cache or a
+      telemetry handler with a unique id that forwards only to its caller. An entry may be private.
+      An allowed function does not write as far as its callers are concerned, so name the function
+      that makes the write, and every helper that reaches it only through that function is clear.
+      An entry that no longer writes, or writes only through another entry, fails. A case template
+      whose setup writes is `{Mod, :__using__}`.
+    * `:global_writers` - `[{module, fun}]`: the host's own functions that write node-global
+      state, such as `{MyApp.Faults, :arm}` over the application environment. A call to one is a
+      write, as a needle is.
+    * `:global_writer_paths` - globs of library files (`["lib/my_app/showcase/**/*.ex"]`) whose
+      functions count as writers when they reach a `:global_writers` entry, in the same file or
+      another. Only `:global_writers` count there, not the needles: library code writes
+      node-global state for its own reasons, such as a cache filled once, and a static read cannot
+      tell that from a write a test makes. Keep the globs to the code tests call: every file is
+      parsed on each run.
+
+  A write made where the test file cannot be read for it is out of reach: a LiveView test that
+  arms a fault only by sending an event (`render_click/2`) to a handler that calls a writer reaches
+  the writer through the socket, not a call, so this guard passes it. Keep such a file
+  `async: false` with a comment naming what it arms.
 
   The checks are also public functions, each taking the options plus the `:tests` and `:helpers`
   paths to read, and returning one message per offence.
@@ -80,6 +100,9 @@ defmodule ScopedEnv.Guard.Case do
       Enum.reject(Path.wildcard("test/**/*_test.exs"), &(&1 == self))
     end)
     |> Keyword.put_new_lazy(:helpers, fn -> Path.wildcard("test/support/**/*.ex") end)
+    |> Keyword.update(:global_writer_paths, [], fn globs ->
+      Enum.flat_map(globs, &Path.wildcard/1)
+    end)
   end
 
   @doc "A serial test file that is neither on the seed list nor commented with its reason."
@@ -106,46 +129,57 @@ defmodule ScopedEnv.Guard.Case do
   @spec async_writes(keyword()) :: [String.t()]
   def async_writes(opts) do
     allow = Keyword.get(opts, :global_write_allow, [])
-    tests = Enum.reject(opts[:tests], &(&1 in allow))
-    writers = writers(opts)
+    scan = scan(opts)
 
-    Guard.global_writes(tests) ++
-      for path <- tests, async?(path), writer <- Helpers.called(path, writers) do
-        "#{path}: calls #{Helpers.describe(writer)}, which writes node-global state; scope it " <>
-          "with ScopedEnv.Test, or keep the file serial"
-      end
+    for path <- opts[:tests],
+        path not in allow,
+        async?(path),
+        write <- Helpers.called(path, scan),
+        do: message(path, write)
   end
 
   @doc "A `:global_write_allow` entry that is gone, or no longer an async file that writes."
   @spec stale_global_write_allow(keyword()) :: [String.t()]
   def stale_global_write_allow(opts) do
-    writers = writers(opts)
+    scan = scan(opts)
 
     for path <- Keyword.get(opts, :global_write_allow, []),
-        not File.exists?(path) or
-          (Guard.global_writes([path]) == [] and
-             not (async?(path) and Helpers.called(path, writers) != [])) do
+        not File.exists?(path) or not async?(path) or Helpers.called(path, scan) == [] do
       "#{path}: no longer an async file that writes node-global state; delete it from " <>
         ":global_write_allow"
     end
   end
 
-  @doc "A `:helper_write_allow` entry that no longer writes node-global state."
+  @doc """
+  A `:helper_write_allow` entry that writes nothing once the other entries are taken out: it no
+  longer writes, or it writes only through another allowed entry.
+  """
   @spec stale_helper_write_allow(keyword()) :: [String.t()]
   def stale_helper_write_allow(opts) do
-    writers = Helpers.scan(opts[:helpers]).writers
-
-    for writer <- Map.keys(Keyword.get(opts, :helper_write_allow, %{})), writer not in writers do
-      "#{Helpers.describe(writer)}: no longer writes node-global state; delete " <>
-        "#{inspect(writer)} from :helper_write_allow"
+    for writer <- Helpers.stale_allow(scan(opts)) do
+      "#{Helpers.describe(writer)}: no longer writes node-global state except through another " <>
+        "allowed entry; delete #{inspect(writer)} from :helper_write_allow"
     end
   end
 
-  # The writing helpers an async file may not call: all of them but the allowed ones.
-  defp writers(opts) do
-    scan = Helpers.scan(opts[:helpers])
-    allowed = Map.keys(Keyword.get(opts, :helper_write_allow, %{}))
-    %{scan | writers: MapSet.difference(scan.writers, MapSet.new(allowed))}
+  defp message(path, write) do
+    case Helpers.needle(write) do
+      {needle, instead} ->
+        "#{path}: `#{String.trim_trailing(needle, "(")}` in an async file; use #{instead}"
+
+      nil ->
+        "#{path}: calls #{Helpers.describe(write)}, which writes node-global state; scope it " <>
+          "with ScopedEnv.Test, or keep the file serial"
+    end
+  end
+
+  # The helpers, with the allowed writers taken out before a write spreads to their callers.
+  defp scan(opts) do
+    Helpers.scan(opts[:helpers],
+      allow: Map.keys(Keyword.get(opts, :helper_write_allow, %{})),
+      global_writers: Keyword.get(opts, :global_writers, []),
+      global_writer_paths: Keyword.get(opts, :global_writer_paths, [])
+    )
   end
 
   defp seed(opts) do
