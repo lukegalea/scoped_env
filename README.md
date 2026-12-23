@@ -100,8 +100,9 @@ no database, and fails when:
 lists async files that still write, and `:helper_write_allow` maps `{module, fun}` to why an async
 file may call that writing helper (a memoised `:persistent_term` cache, say). Name the function
 that makes the write, even a private one: its callers are clear too. `:global_writers` names your
-own functions that write node-global state, and `:global_writer_paths` the `lib/` files whose
-functions reach them. Calls resolve through `alias` and `import`. Say why next to each list. The primitives (`ScopedEnv.Guard.global_writes/2`, `undocumented_serial/2`) are public for
+own functions that write node-global state (a declared writer that no longer exists fails), and
+`:global_writer_paths` the `lib/` files whose functions reach them. Calls resolve through `alias`
+and `import`, and a call by name (`apply(Mod, :fun, args)`) counts. Say why next to each list. The primitives (`ScopedEnv.Guard.global_writes/2`, `undocumented_serial/2`) are public for
 checks of your own.
 
 ## What stays serial

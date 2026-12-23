@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.3.1
+
+Closes gaps where the guard read less than it should:
+
+- A def inside a block at module or file level (`if Code.ensure_loaded?(X) do ... end`,
+  `unless`, `for`) is read as a def. Before, such a function was never seen as a writer, so an
+  async file calling it passed.
+- A call by name is a call: a literal module and a literal atom side by side among a call's
+  arguments count as a call of that function (`apply(Mod, :fun, args)`,
+  `:erpc.call(node, Mod, :fun, args)`, a helper of that shape), as do `&fun/1` after an import and
+  `defdelegate` (with `as:`). Module attributes (`@spec arm(...)`) no longer count as code run by
+  `use`.
+- A `:helper_write_allow` entry naming a private function covers only the private one. Before, it
+  also cleared a public function of the same name in that module.
+- A `:global_writers` entry defined nowhere (in no file read, exported by no module that loads)
+  fails the new check "every declared global writer is still defined", so a rename cannot leave
+  its check checking nothing. A `:helper_write_allow` entry defined nowhere is stale, declared
+  writers included.
+- `ScopedEnv.Guard.Case` reads the helpers and library files once per guard module (`config/1`
+  builds `:scan` in `setup_all`), not once per check.
+- `ScopedEnv.Guard.Helpers.missing_writers/1` and `defined?/2` are new.
+
 ## v0.3.0
 
 - `:helper_write_allow` entries are taken out before a write spreads to callers, and may name a
