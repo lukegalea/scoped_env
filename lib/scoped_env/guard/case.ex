@@ -18,7 +18,10 @@ defmodule ScopedEnv.Guard.Case do
       `alias X, as: Y`, `alias X.{A, B}`) and `import`, in test files, helpers and
       `:global_writer_paths` alike;
     * an allowed file is gone, or no longer writes (the list only shrinks);
-    * a `:helper_write_allow` entry writes nothing once the other entries are taken out.
+    * a `:helper_write_allow` entry writes nothing once the other entries are taken out, or names
+      a function defined nowhere;
+    * a `:global_writers` entry is defined nowhere: in no file read and not exported by a module
+      that loads, so a renamed writer cannot leave its check checking nothing.
 
   Options:
 
@@ -28,7 +31,8 @@ defmodule ScopedEnv.Guard.Case do
       the list.
     * `:helper_write_allow` - `%{{module, fun} => why an async file may call it}`: helper functions
       whose write is safe under concurrency, such as a memoised `:persistent_term` cache or a
-      telemetry handler with a unique id that forwards only to its caller. An entry may be private.
+      telemetry handler with a unique id that forwards only to its caller. An entry may be private,
+      and then covers only the private function: a public one of the same name is still checked.
       An allowed function does not write as far as its callers are concerned, so name the function
       that makes the write, and every helper that reaches it only through that function is clear.
       An entry that no longer writes, or writes only through another entry, fails. A case template
@@ -41,15 +45,20 @@ defmodule ScopedEnv.Guard.Case do
       another. Only `:global_writers` count there, not the needles: library code writes
       node-global state for its own reasons, such as a cache filled once, and a static read cannot
       tell that from a write a test makes. Keep the globs to the code tests call: every file is
-      parsed on each run.
+      parsed once per run.
 
   A write made where the test file cannot be read for it is out of reach: a LiveView test that
   arms a fault only by sending an event (`render_click/2`) to a handler that calls a writer reaches
   the writer through the socket, not a call, so this guard passes it. Keep such a file
   `async: false` with a comment naming what it arms.
 
+  A call is seen when it names its function: `Mod.fun(...)`, `fun(...)` after an import, a
+  capture, `defdelegate`, or a literal module and atom side by side in a call's arguments
+  (`apply(Mod, :fun, args)`, `:erpc.call(node, Mod, :fun, args)`). See `ScopedEnv.Guard.Helpers`.
+
   The checks are also public functions, each taking the options plus the `:tests` and `:helpers`
-  paths to read, and returning one message per offence.
+  paths to read, and returning one message per offence. `config/1` reads the helpers and library
+  files once into `:scan`; the checks reuse it.
   """
 
   alias ScopedEnv.Guard
@@ -63,34 +72,45 @@ defmodule ScopedEnv.Guard.Case do
 
       @scoped_env_guard Keyword.put(unquote(opts), :self, Path.relative_to_cwd(__ENV__.file))
 
-      defp scoped_env_guard(check) do
-        apply(ScopedEnv.Guard.Case, check, [ScopedEnv.Guard.Case.config(@scoped_env_guard)])
+      # The helpers and library files are read once for every check.
+      setup_all do
+        %{scoped_env_guard: ScopedEnv.Guard.Case.config(@scoped_env_guard)}
       end
 
-      test "a serial test file is on the seed list or names the global resource that forces it" do
-        assert scoped_env_guard(:unlisted_serial) == []
+      test "a serial test file is on the seed list or names the global resource that forces it",
+           %{scoped_env_guard: guard} do
+        assert ScopedEnv.Guard.Case.unlisted_serial(guard) == []
       end
 
-      test "every seed entry is still a serial test file, so the list only shrinks" do
-        assert scoped_env_guard(:stale_seed) == []
+      test "every seed entry is still a serial test file, so the list only shrinks",
+           %{scoped_env_guard: guard} do
+        assert ScopedEnv.Guard.Case.stale_seed(guard) == []
       end
 
-      test "an async test file writes no node-global state, itself or through a helper" do
-        assert scoped_env_guard(:async_writes) == []
+      test "an async test file writes no node-global state, itself or through a helper",
+           %{scoped_env_guard: guard} do
+        assert ScopedEnv.Guard.Case.async_writes(guard) == []
       end
 
-      test "every global-write allow entry still writes node-global state, so the list only shrinks" do
-        assert scoped_env_guard(:stale_global_write_allow) == []
+      test "every global-write allow entry still writes node-global state, so the list only shrinks",
+           %{scoped_env_guard: guard} do
+        assert ScopedEnv.Guard.Case.stale_global_write_allow(guard) == []
       end
 
-      test "every helper-write allow entry still writes node-global state, so the list only shrinks" do
-        assert scoped_env_guard(:stale_helper_write_allow) == []
+      test "every helper-write allow entry still writes node-global state, so the list only shrinks",
+           %{scoped_env_guard: guard} do
+        assert ScopedEnv.Guard.Case.stale_helper_write_allow(guard) == []
+      end
+
+      test "every declared global writer is still defined", %{scoped_env_guard: guard} do
+        assert ScopedEnv.Guard.Case.missing_global_writers(guard) == []
       end
     end
   end
 
   @doc false
-  # The options plus the files a guard in the current directory reads, leaving out its own file.
+  # The options plus the files a guard in the current directory reads, leaving out its own file,
+  # and the scan of the helpers and library files the checks share.
   @spec config(keyword()) :: keyword()
   def config(opts) do
     self = Keyword.get(opts, :self)
@@ -103,6 +123,7 @@ defmodule ScopedEnv.Guard.Case do
     |> Keyword.update(:global_writer_paths, [], fn globs ->
       Enum.flat_map(globs, &Path.wildcard/1)
     end)
+    |> then(&Keyword.put_new_lazy(&1, :scan, fn -> scan(&1) end))
   end
 
   @doc "A serial test file that is neither on the seed list nor commented with its reason."
@@ -156,9 +177,25 @@ defmodule ScopedEnv.Guard.Case do
   """
   @spec stale_helper_write_allow(keyword()) :: [String.t()]
   def stale_helper_write_allow(opts) do
-    for writer <- Helpers.stale_allow(scan(opts)) do
-      "#{Helpers.describe(writer)}: no longer writes node-global state except through another " <>
-        "allowed entry; delete #{inspect(writer)} from :helper_write_allow"
+    scan = scan(opts)
+
+    for writer <- Helpers.stale_allow(scan) do
+      if Helpers.defined?(scan, writer) do
+        "#{Helpers.describe(writer)}: no longer writes node-global state except through another " <>
+          "allowed entry; delete #{inspect(writer)} from :helper_write_allow"
+      else
+        "#{Helpers.describe(writer)}: defined nowhere (renamed or removed?); delete " <>
+          "#{inspect(writer)} from :helper_write_allow"
+      end
+    end
+  end
+
+  @doc "A `:global_writers` entry defined in no file read and exported by no module that loads."
+  @spec missing_global_writers(keyword()) :: [String.t()]
+  def missing_global_writers(opts) do
+    for writer <- Helpers.missing_writers(scan(opts)) do
+      "#{Helpers.describe(writer)}: declared in :global_writers but defined nowhere (renamed or " <>
+        "removed?), so nothing checks calls to it; update #{inspect(writer)} in :global_writers"
     end
   end
 
@@ -175,7 +212,11 @@ defmodule ScopedEnv.Guard.Case do
 
   # The helpers, with the allowed writers taken out before a write spreads to their callers.
   defp scan(opts) do
-    Helpers.scan(opts[:helpers],
+    Keyword.get_lazy(opts, :scan, fn -> build_scan(opts) end)
+  end
+
+  defp build_scan(opts) do
+    Helpers.scan(Keyword.get(opts, :helpers, []),
       allow: Map.keys(Keyword.get(opts, :helper_write_allow, %{})),
       global_writers: Keyword.get(opts, :global_writers, []),
       global_writer_paths: Keyword.get(opts, :global_writer_paths, [])

@@ -450,4 +450,218 @@ defmodule ScopedEnv.Guard.CaseTest do
              ]
     end
   end
+
+  describe "defs inside a block" do
+    test "a def inside a module-level or file-level block is read, as one at the top level is",
+         %{tmp_dir: dir} do
+      write!(dir, "lib/my_app/tour.ex", """
+      defmodule MyApp.Tour do
+        alias MyApp.Faults
+
+        if Mix.env() != :prod do
+          def nested_arm, do: Faults.arm(:lost, :raise)
+        else
+          def nested_arm, do: :ok
+        end
+
+        unless Code.ensure_loaded?(Nope) do
+          for point <- [:a, :b] do
+            def unquote(:"arm_\#{point}")(), do: :ok
+          end
+
+          def arm_both, do: nested_arm()
+        end
+      end
+      """)
+
+      write!(dir, "lib/my_app/optional.ex", """
+      if Code.ensure_loaded?(Jason) do
+        defmodule MyApp.Optional do
+          def arm, do: MyApp.Faults.arm(:optional, :raise)
+        end
+      end
+      """)
+
+      helper =
+        write!(dir, "support/env_helpers.ex", """
+        defmodule MyApp.EnvHelpers do
+          if true do
+            def put!(value), do: Application.put_env(:my_app, :key, value)
+          end
+        end
+        """)
+
+      nested = async_test!(dir, "nested_test.exs", ~s|  test "x", do: MyApp.Tour.nested_arm()|)
+      both = async_test!(dir, "both_test.exs", ~s|  test "x", do: MyApp.Tour.arm_both()|)
+      optional = async_test!(dir, "optional_test.exs", ~s|  test "x", do: MyApp.Optional.arm()|)
+      put = async_test!(dir, "put_test.exs", ~s|  test "x", do: MyApp.EnvHelpers.put!(1)|)
+
+      opts =
+        Case.config(
+          tests: [nested, both, optional, put],
+          helpers: [helper],
+          global_writers: [{MyApp.Faults, :arm}],
+          global_writer_paths: [Path.join(dir, "lib/**/*.ex")]
+        )
+
+      assert Enum.sort(Case.async_writes(opts)) ==
+               Enum.sort([
+                 "#{nested}: calls MyApp.Tour.nested_arm, which writes node-global state; scope it with ScopedEnv.Test, or keep the file serial",
+                 "#{both}: calls MyApp.Tour.arm_both, which writes node-global state; scope it with ScopedEnv.Test, or keep the file serial",
+                 "#{optional}: calls MyApp.Optional.arm, which writes node-global state; scope it with ScopedEnv.Test, or keep the file serial",
+                 "#{put}: calls MyApp.EnvHelpers.put!, which writes node-global state; scope it with ScopedEnv.Test, or keep the file serial"
+               ])
+    end
+  end
+
+  describe "calls by name" do
+    test "a literal module and atom side by side in a call, a capture or a delegate is a call",
+         %{tmp_dir: dir} do
+      write!(dir, "lib/my_app/tour.ex", """
+      defmodule MyApp.Tour do
+        def arm_lost_answer, do: MyApp.Faults.arm(:lost, :raise)
+        def resource, do: :ok
+        defdelegate arm_point(point, action), to: MyApp.Faults, as: :arm
+        defdelegate disarm_all, to: MyApp.Faults
+      end
+      """)
+
+      write!(dir, "lib/my_app/remote.ex", """
+      defmodule MyApp.Remote do
+        def arm_on(node), do: :erpc.call(node, MyApp.Faults, :arm, [:p, :raise])
+      end
+      """)
+
+      tests =
+        for {name, body} <- [
+              applied: ~s|  test "x", do: apply(MyApp.Tour, :arm_lost_answer, [])|,
+              seeded: """
+                alias MyApp.Tour
+                defp seed_call(_seed, mod, fun, args), do: apply(mod, fun, args)
+                test "x", do: seed_call(:seed, Tour, :arm_lost_answer, [])
+              """,
+              erpc: ~s|  test "x", do: :erpc.call(node(), MyApp.Faults, :arm, [:p, :raise])|,
+              captured:
+                ~s|  test "x", do: Enum.each([1], fn _ -> (&MyApp.Tour.arm_lost_answer/0).() end)|,
+              local_capture: """
+                import MyApp.Faults
+                test "x", do: Enum.each([:p], &disarm_all/0)
+              """,
+              delegated: ~s|  test "x", do: MyApp.Tour.arm_point(:p, :raise)|,
+              delegated_same_name: ~s|  test "x", do: MyApp.Tour.disarm_all()|,
+              remote: ~s|  test "x", do: MyApp.Remote.arm_on(node())|,
+              unrelated: """
+                alias MyApp.Tour
+                test "x", do: {Tour.resource(), Keyword.get([a: 1], :a), send(self(), {Tour, :x})}
+              """
+            ],
+            into: %{},
+            do: {name, async_test!(dir, "#{name}_test.exs", body)}
+
+      opts =
+        Case.config(
+          tests: Map.values(tests),
+          helpers: [],
+          global_writers: [{MyApp.Faults, :arm}, {MyApp.Faults, :disarm_all}],
+          global_writer_paths: [Path.join(dir, "lib/**/*.ex")]
+        )
+
+      called = fn write ->
+        "calls #{write}, which writes node-global state; scope it with ScopedEnv.Test, or keep " <>
+          "the file serial"
+      end
+
+      assert Enum.sort(Case.async_writes(opts)) ==
+               Enum.sort([
+                 "#{tests.applied}: #{called.("MyApp.Tour.arm_lost_answer")}",
+                 "#{tests.seeded}: #{called.("MyApp.Tour.arm_lost_answer")}",
+                 "#{tests.erpc}: #{called.("MyApp.Faults.arm")}",
+                 "#{tests.captured}: #{called.("MyApp.Tour.arm_lost_answer")}",
+                 "#{tests.local_capture}: #{called.("MyApp.Faults.disarm_all")}",
+                 "#{tests.delegated}: #{called.("MyApp.Tour.arm_point")}",
+                 "#{tests.delegated_same_name}: #{called.("MyApp.Tour.disarm_all")}",
+                 "#{tests.remote}: #{called.("MyApp.Remote.arm_on")}"
+               ])
+    end
+  end
+
+  describe "private allow entries" do
+    test "allowing a private function leaves a public one of the same name checked", %{
+      tmp_dir: dir
+    } do
+      helper =
+        write!(dir, "support/h.ex", """
+        defmodule MyApp.H do
+          def spec_only, do: :ok
+          def cached(key), do: Application.put_env(:x, key, 1)
+          defp cached, do: :persistent_term.put(:s, 1)
+          def memo, do: cached()
+        end
+        """)
+
+      public = async_test!(dir, "public_test.exs", ~s|  test "x", do: MyApp.H.cached(:a)|)
+
+      opts = [
+        tests: [public],
+        helpers: [helper],
+        helper_write_allow: %{{MyApp.H, :cached} => "memoises one value"}
+      ]
+
+      assert [message] = Case.async_writes(opts)
+      assert message =~ "#{public}: calls MyApp.H.cached, which writes"
+      assert Case.stale_helper_write_allow(opts) == []
+    end
+  end
+
+  describe "missing_global_writers/1" do
+    test "a declared writer defined nowhere fails, and so does an allow entry naming it", %{
+      tmp_dir: dir
+    } do
+      write!(dir, "lib/my_app/faults.ex", """
+      defmodule MyApp.Faults do
+        if true do
+          def arm(_point, _action), do: :ok
+        end
+
+        defmacro armed(point), do: point
+      end
+      """)
+
+      opts =
+        Case.config(
+          tests: [],
+          helpers: [],
+          global_writers: [
+            {MyApp.Faults, :arm},
+            {MyApp.Faults, :armed},
+            {Application, :put_env},
+            {MyApp.Gone, :arm}
+          ],
+          global_writer_paths: [Path.join(dir, "lib/**/*.ex")],
+          helper_write_allow: %{{MyApp.Gone, :arm} => "renamed since"}
+        )
+
+      assert Case.missing_global_writers(opts) == [
+               "MyApp.Gone.arm: declared in :global_writers but defined nowhere (renamed or removed?), so nothing checks calls to it; update {MyApp.Gone, :arm} in :global_writers"
+             ]
+
+      assert Case.stale_helper_write_allow(opts) == [
+               "MyApp.Gone.arm: defined nowhere (renamed or removed?); delete {MyApp.Gone, :arm} from :helper_write_allow"
+             ]
+    end
+  end
+
+  describe "config/1" do
+    test "reads the helpers and library files once, for every check", %{tmp_dir: dir} do
+      helper =
+        write!(dir, "support/h.ex", "defmodule H do\n  def w, do: Logger.configure([])\nend\n")
+
+      calls = async_test!(dir, "calls_test.exs", ~s|  test "x", do: H.w()|)
+      opts = Case.config(tests: [calls], helpers: [helper], serial_seed: [])
+      File.rm!(helper)
+
+      assert [message] = Case.async_writes(opts)
+      assert message =~ "#{calls}: calls H.w, which writes"
+    end
+  end
 end
